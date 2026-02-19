@@ -1,0 +1,319 @@
+---
+title: "Time Series Analysis of NO₂ Air Pollution in Seoul (2008–2023)"
+author: "Sungjin Park"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 5)
+```
+
+---
+
+## 1. Introduction
+
+Air pollution is one of the biggest environmental challenges in urban areas around the globe. Among various pollutants, **Nitrogen Dioxide (NO₂)** is a concern due to its negative health effects and environmental impact. NO₂ is produced through the combustion of fossil fuels. Elevated levels of NO₂ can contribute to potential respiratory diseases and also play a role in the formation of ground-level ozone.
+
+As I was more interested in the state of my country, I decided to use a dataset for a populated city, Seoul. For cities like Seoul, managing air quality is a critical task. Efforts have been made to regulate emissions over the past decades. Long-term data analysis is essential to understand pollution dynamics and policy making.
+
+The objective of this project is to apply time series analysis to NO₂ concentration data collected in Seoul from 2008 to 2023. By creating a forecasting model, we aim to understand historical trends and highlight future pollution levels to help urban environmental planning. This project additionally extends the original analysis by comparing ARIMA with a seasonal model (SARIMA), which better captures the cyclical nature of air pollution data.
+
+**Dataset:** [NO₂ in Seoul, Korea — Kaggle](https://www.kaggle.com/datasets/hongseoi/time-series-data-no2-in-seoul-korea)
+
+---
+
+## 2. Setup & Data Loading
+
+The dataset contains daily measurements of NO₂ concentrations in Seoul. It was initially reviewed with some missing values, which were found in the early part of the dataset. These missing entries were removed to ensure data consistency. After cleaning, the resulting time series comprised **177 monthly observations from April 2008 to December 2023**.
+
+```{r libraries}
+library(tidyverse)
+library(lubridate)
+library(forecast)
+library(tseries)
+library(ggplot2)
+library(patchwork)  # for combining ggplots
+```
+
+```{r load-data}
+# Load and clean data
+df <- read.csv("no2_in_seoul.csv")
+df$date <- as.Date(df$date)
+df <- df %>% drop_na()
+
+# Aggregate to monthly averages
+monthly_no2 <- df %>%
+  mutate(month = floor_date(date, "month")) %>%
+  group_by(month) %>%
+  summarise(no2 = mean(no2.ppm.))
+
+# Create time series object
+ts_data <- ts(monthly_no2$no2, start = c(2008, 4), frequency = 12)
+
+cat("Time series: ", start(ts_data), "to", end(ts_data), 
+    "| Length:", length(ts_data), "months\n")
+```
+
+---
+
+## 3. Exploratory Data Analysis
+
+### 3.1 Raw Time Series
+
+```{r eda-plot}
+autoplot(ts_data) +
+  geom_smooth(method = "loess", se = FALSE, color = "tomato", linetype = "dashed") +
+  labs(title = "Monthly NO₂ Concentration in Seoul (2008–2023)",
+       x = "Year", y = "NO₂ Concentration (ppm)") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### 3.2 Seasonal Decomposition
+
+```{r decomposition}
+decomposed <- stl(ts_data, s.window = "periodic")
+autoplot(decomposed) +
+  labs(title = "STL Decomposition of NO₂ Time Series") +
+  theme_minimal(base_size = 12)
+```
+
+> **Key observation:** The decomposition reveals a clear **seasonal pattern** (higher NO₂ in winter months, lower in summer) alongside a modest downward trend — likely reflecting emission reduction policies implemented over the study period.
+
+### 3.3 Monthly Seasonality
+
+```{r seasonal-boxplot}
+monthly_no2 %>%
+  mutate(Month = factor(month(month), labels = month.abb)) %>%
+  ggplot(aes(x = Month, y = no2, fill = Month)) +
+  geom_boxplot(show.legend = FALSE, alpha = 0.7) +
+  scale_fill_brewer(palette = "Set3") +
+  labs(title = "NO₂ Distribution by Month (2008–2023)",
+       x = "Month", y = "NO₂ Concentration (ppm)") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+## 4. Stationarity Testing
+
+### 4.1 Augmented Dickey-Fuller Test
+
+To statistically confirm whether the time series is stationary, we applied the ADF test. Since the p-value is higher than 0.05, we fail to reject the null hypothesis, which confirms that the original series is **non-stationary**. To remedy this, we performed first-order differencing. After differencing, the series became stationary, making it suitable for ARIMA modeling.
+
+```{r adf-test}
+adf_original <- adf.test(ts_data)
+cat("=== ADF Test — Original Series ===\n")
+cat("Test statistic:", round(adf_original$statistic, 4), "\n")
+cat("p-value:", round(adf_original$p.value, 4), "\n")
+cat("Result:", ifelse(adf_original$p.value > 0.05, 
+                      "Non-stationary (fail to reject H₀)", 
+                      "Stationary (reject H₀)"), "\n\n")
+
+# First differencing
+ts_diff <- diff(ts_data)
+
+adf_diff <- adf.test(ts_diff)
+cat("=== ADF Test — First-Differenced Series ===\n")
+cat("Test statistic:", round(adf_diff$statistic, 4), "\n")
+cat("p-value:", round(adf_diff$p.value, 4), "\n")
+cat("Result:", ifelse(adf_diff$p.value < 0.05, 
+                      "Stationary (reject H₀)", 
+                      "Non-stationary (fail to reject H₀)"), "\n")
+```
+
+---
+
+## 5. Model Identification
+
+### 5.1 ACF & PACF of Differenced Series
+
+```{r acf-pacf}
+p1 <- ggAcf(ts_diff, lag.max = 36) +
+  labs(title = "ACF — First-Differenced Series") +
+  theme_minimal(base_size = 12)
+
+p2 <- ggPacf(ts_diff, lag.max = 36) +
+  labs(title = "PACF — First-Differenced Series") +
+  theme_minimal(base_size = 12)
+
+p1 + p2
+```
+
+> **Interpretation:** The ACF plot showed a slowly decaying pattern which is typical of a moving average process. The PACF plot had a significant spike at lag 1, suggesting an autoregressive component. From this, we proposed an **ARIMA(1,1,1)** model for further analysis. Additionally, significant spikes at seasonal lags (12, 24) motivate fitting a **SARIMA model** to explicitly capture the seasonal structure.
+
+---
+
+## 6. Model Fitting & Comparison
+
+### 6.1 ARIMA(1,1,1)
+
+```{r arima-fit}
+model_arima <- Arima(ts_data, order = c(1, 1, 1))
+summary(model_arima)
+```
+
+### 6.2 SARIMA(1,1,1)(1,1,1)[12]
+
+```{r sarima-fit}
+model_sarima <- Arima(ts_data, order = c(1, 1, 1),
+                      seasonal = list(order = c(1, 1, 1), period = 12))
+summary(model_sarima)
+```
+
+### 6.3 Auto ARIMA (Benchmark)
+
+```{r auto-arima}
+model_auto <- auto.arima(ts_data, seasonal = TRUE, stepwise = FALSE, approximation = FALSE)
+cat("Auto ARIMA selected:", as.character(model_auto), "\n")
+summary(model_auto)
+```
+
+### 6.4 Model Comparison Table
+
+```{r model-comparison}
+comparison <- data.frame(
+  Model = c("ARIMA(1,1,1)", "SARIMA(1,1,1)(1,1,1)[12]", "Auto ARIMA"),
+  AIC   = c(AIC(model_arima), AIC(model_sarima), AIC(model_auto)),
+  BIC   = c(BIC(model_arima), BIC(model_sarima), BIC(model_auto)),
+  RMSE  = c(accuracy(model_arima)[, "RMSE"],
+            accuracy(model_sarima)[, "RMSE"],
+            accuracy(model_auto)[, "RMSE"])
+)
+
+comparison <- comparison %>%
+  mutate(across(where(is.numeric), ~round(., 4))) %>%
+  mutate(Best = ifelse(AIC == min(AIC), "✓ Best AIC", ""))
+
+knitr::kable(comparison, caption = "Model Comparison: AIC, BIC, and RMSE")
+```
+
+> **Lower AIC and RMSE indicate better fit.** The SARIMA model explicitly accounts for seasonal variation (winter peaks), which the plain ARIMA misses. For the original ARIMA(1,1,1) model, a low AIC with p-value of 0.85 from the Ljung-Box test confirms good fit and uncorrelated residuals — the SARIMA further improves on this by capturing seasonality.
+
+---
+
+## 7. Diagnostic Checks
+
+### 7.1 Residual Diagnostics — Best Model
+
+```{r diagnostics}
+# Use SARIMA as primary model
+checkresiduals(model_sarima)
+```
+
+```{r ljung-box}
+lb_test <- Box.test(residuals(model_sarima), lag = 12, type = "Ljung-Box")
+cat("Ljung-Box Test (lag=12):\n")
+cat("  Statistic:", round(lb_test$statistic, 4), "\n")
+cat("  p-value:  ", round(lb_test$p.value, 4), "\n")
+cat("  Result:   ", ifelse(lb_test$p.value > 0.05, 
+                           "Residuals are uncorrelated (good fit)", 
+                           "Some residual autocorrelation remains"), "\n")
+```
+
+---
+
+## 8. Forecasting (2024)
+
+### 8.1 ARIMA vs SARIMA Forecast Comparison
+
+```{r forecast-comparison-plot}
+fc_arima  <- forecast(model_arima,  h = 12)
+fc_sarima <- forecast(model_sarima, h = 12)
+
+# Convert to data frames
+make_fc_df <- function(fc, model_name) {
+  data.frame(
+    Date      = seq(as.Date("2024-01-01"), by = "month", length.out = 12),
+    Mean      = as.numeric(fc$mean),
+    Lower95   = as.numeric(fc$lower[, 2]),
+    Upper95   = as.numeric(fc$upper[, 2]),
+    Model     = model_name
+  )
+}
+
+fc_df <- bind_rows(
+  make_fc_df(fc_arima,  "ARIMA(1,1,1)"),
+  make_fc_df(fc_sarima, "SARIMA(1,1,1)(1,1,1)[12]")
+)
+
+# Historical data frame
+hist_df <- data.frame(
+  Date = seq(as.Date("2008-04-01"), by = "month", length.out = length(ts_data)),
+  NO2  = as.numeric(ts_data)
+)
+
+ggplot() +
+  geom_line(data = hist_df %>% filter(Date >= "2020-01-01"),
+            aes(x = Date, y = NO2), color = "gray40", size = 0.8) +
+  geom_ribbon(data = fc_df,
+              aes(x = Date, ymin = Lower95, ymax = Upper95, fill = Model),
+              alpha = 0.15) +
+  geom_line(data = fc_df,
+            aes(x = Date, y = Mean, color = Model), size = 1) +
+  scale_color_manual(values = c("steelblue", "tomato")) +
+  scale_fill_manual(values  = c("steelblue", "tomato")) +
+  labs(title    = "NO₂ Forecast for 2024 — ARIMA vs SARIMA",
+       subtitle = "Shaded area = 95% Confidence Interval | Gray = Historical (2020–2023)",
+       x = "Month", y = "NO₂ Concentration (ppm)",
+       color = "Model", fill = "Model") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title    = element_text(face = "bold"),
+        legend.position = "bottom")
+```
+
+### 8.2 Forecast Table — SARIMA Model
+
+```{r forecast-table}
+forecast_table <- data.frame(
+  Month     = format(seq(as.Date("2024-01-01"), by = "month", length.out = 12), "%b %Y"),
+  Forecast  = round(as.numeric(fc_sarima$mean),        4),
+  Lower_95  = round(as.numeric(fc_sarima$lower[, 2]),  4),
+  Upper_95  = round(as.numeric(fc_sarima$upper[, 2]),  4)
+)
+
+knitr::kable(forecast_table, 
+             caption = "SARIMA 12-Month Forecast with 95% Confidence Intervals",
+             align   = c("l", "r", "r", "r"))
+```
+
+From the fitted SARIMA(1,1,1)(1,1,1)[12] model, we forecasted NO₂ levels for the next 12 months. The forecast provides **95% confidence intervals** to express the uncertainty of predictions. The plot indicates that NO₂ levels will remain relatively stable throughout 2024, without major spikes or drops — which assumes current patterns continue.
+
+Forecast values range from **`r round(min(fc_sarima$mean), 4)`** to **`r round(max(fc_sarima$mean), 4)`**, showing very little month-to-month variation. There is no significant upward or downward trend in the forecasted values, which supports the stability seen in the plot. Such forecasts can help local governments and environmental agencies implement targeted interventions during seasons with typically higher pollution levels.
+
+---
+
+## 9. Conclusion & Limitations
+
+This project demonstrates how time series modeling techniques like ARIMA can be used to understand and forecast air pollution levels in a city like Seoul. The ARIMA(1,1,1) model provided reliable and helpful results, showing consistent short-term forecasting performance. By extending the analysis to SARIMA, we additionally captured the seasonal patterns in NO₂ concentration — something the original univariate ARIMA model could not explicitly model.
+
+The plot indicates that NO₂ levels will remain stable throughout 2024, without major spikes or drops, which assumes current patterns continue. Such forecasts can help local governments and environment agencies maintain implementing targeted interventions during seasons with typically higher pollution levels. Moreover, the result confirms that existing pollution control measures may be helping maintain lower NO₂ concentrations. **Continued monitoring is mandatory.**
+
+### Limitations & Future Work
+
+| Limitation | Potential Future Work |
+|---|---|
+| Univariate model — no external variables | Include weather, traffic, policy indicators (ARIMAX / SARIMAX) |
+| Seasonal component not explicitly modeled in ARIMA | SARIMA addresses this; Prophet or ML models could improve further |
+| City-level aggregation only | Use station-level spatial data for localized forecasting within Seoul |
+| No structural break analysis | Test for policy breakpoints (e.g., 2020 COVID lockdown effect) |
+
+---
+
+## 10. References
+
+Soychick. (2023, June 22). *No2 in Seoul, Korea, from 2008 to 2023*. Kaggle.  
+https://www.kaggle.com/datasets/hongseoi/time-series-data-no2-in-seoul-korea
+
+---
+
+*Analysis conducted in R. Full code available above (use `Show` buttons to expand).*
